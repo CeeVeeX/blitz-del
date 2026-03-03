@@ -1,0 +1,18 @@
+[package]
+name = "blitz-del"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+jwalk = "0.8"
+num_cpus = "1"
+rand = "0.8"
+clap = { version = "4", features = ["derive"] }
+
+windows = { version = "0.54", features = [
+"Win32_Foundation",
+"Win32_Storage_FileSystem",
+"Win32_System_IO"
+]}
