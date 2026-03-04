@@ -68,6 +68,7 @@ dependencies = [
  "jwalk",
  "num_cpus",
  "rand",
+ "rayon",
  "windows",
 ]
 

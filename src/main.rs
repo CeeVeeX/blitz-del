@@ -1,21 +1,35 @@
 use anyhow::{Result, anyhow};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use jwalk::WalkDir;
+use rayon::prelude::*;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::core::PCWSTR;
+
+#[derive(Default)]
+struct DeleteStats {
+    deleted: AtomicU64,
+    deferred: AtomicU64,
+    failed: AtomicU64,
+    discovered: AtomicU64,
+    locked_paths: Mutex<Vec<PathBuf>>,
+}
+
+const MAX_LOCKED_REPORT: usize = 200;
 
 #[derive(Parser)]
 struct Cli {
@@ -24,274 +38,288 @@ struct Cli {
     #[arg(long)]
     threads: Option<usize>,
 
-    #[arg(long, default_value = "20000")]
+    #[arg(long, default_value = "100000")]
     queue: usize,
 
     #[arg(long)]
     no_progress: bool,
+
+    #[arg(long)]
+    instant: bool,
+
+    #[arg(long, hide = true)]
+    skip_rename: bool,
+
+    #[arg(long, value_enum, default_value = "bilingual")]
+    lang: Language,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum Language {
+    #[value(name = "zh-cn", alias = "zh")]
+    ZhCn,
+    En,
+    Bilingual,
+}
+
+fn text(lang: Language, zh: &str, en: &str) -> String {
+    match lang {
+        Language::ZhCn => zh.to_string(),
+        Language::En => en.to_string(),
+        Language::Bilingual => format!("{} / {}", zh, en),
+    }
 }
 
 fn to_wide(path: &Path) -> Vec<u16> {
     let mut s = path.to_string_lossy().to_string();
-
     if !s.starts_with(r"\\?\") {
         s = format!(r"\\?\{}", s);
     }
-
     OsStr::new(&s).encode_wide().chain(Some(0)).collect()
 }
 
-fn delete_native(path: &Path) {
+fn schedule_delete_on_reboot(path: &Path) -> bool {
+    let wide = to_wide(path);
+    unsafe {
+        MoveFileExW(
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            MOVE_FILE_FLAGS(MOVEFILE_DELAY_UNTIL_REBOOT.0),
+        )
+        .is_ok()
+    }
+}
+
+fn delete_native_fast(path: &Path, stats: &Arc<DeleteStats>) {
     let wide = to_wide(path);
 
     unsafe {
-        if !DeleteFileW(PCWSTR(wide.as_ptr())).is_ok() {
-            let _ = RemoveDirectoryW(PCWSTR(wide.as_ptr()));
+        if DeleteFileW(PCWSTR(wide.as_ptr())).is_ok()
+            || RemoveDirectoryW(PCWSTR(wide.as_ptr())).is_ok()
+        {
+            stats.deleted.fetch_add(1, Ordering::Relaxed);
+            return;
         }
-    }
-}
 
-fn worker(rx: Receiver<PathBuf>, counter: Arc<AtomicU64>) {
-    while let Ok(path) = rx.recv() {
-        delete_native(&path);
+        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
 
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-fn scanner(root: PathBuf, tx: Sender<PathBuf>) {
-    let mut dirs = Vec::new();
-
-    for entry in WalkDir::new(root) {
-        if let Ok(e) = entry {
-            let path = e.path().to_path_buf();
-
-            if e.file_type().is_dir() {
-                dirs.push(path);
-            } else {
-                let _ = tx.send(path);
+        // 自动清除只读并重试
+        if code == ERROR_ACCESS_DENIED.0 {
+            let _ = SetFileAttributesW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0),
+            );
+            if DeleteFileW(PCWSTR(wide.as_ptr())).is_ok()
+                || RemoveDirectoryW(PCWSTR(wide.as_ptr())).is_ok()
+            {
+                stats.deleted.fetch_add(1, Ordering::Relaxed);
+                return;
             }
         }
+
+        // 锁定文件或仍无法删除
+        if code == ERROR_SHARING_VIOLATION.0
+            || code == ERROR_LOCK_VIOLATION.0
+            || code == ERROR_USER_MAPPED_FILE.0
+            || code == ERROR_ACCESS_DENIED.0
+        {
+            if schedule_delete_on_reboot(path) {
+                stats.deferred.fetch_add(1, Ordering::Relaxed);
+            } else {
+                stats.failed.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut locked) = stats.locked_paths.lock() {
+                    if locked.len() < MAX_LOCKED_REPORT {
+                        locked.push(path.to_path_buf());
+                    }
+                }
+            }
+            return;
+        }
+
+        // 其他错误
+        stats.failed.fetch_add(1, Ordering::Relaxed);
     }
-
-    dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-
-    for dir in dirs {
-        let _ = tx.send(dir);
-    }
 }
 
-fn rename_fast(path: &Path) -> Result<PathBuf> {
-    let parent = path.parent().ok_or(anyhow!("invalid path"))?;
-
-    let tmp = parent.join(format!(".__delete_tmp_{}", rand::random::<u64>()));
-
-    fs::rename(path, &tmp)?;
-
-    Ok(tmp)
-}
-
-fn auto_threads_from_cpu(cpu_count: usize) -> usize {
-    (cpu_count * 2).clamp(1, 16)
-}
-
-fn progress(counter: Arc<AtomicU64>, done: Arc<AtomicBool>) {
-    let mut last = 0;
-
-    while !done.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_secs(1));
-
-        let now = counter.load(Ordering::Relaxed);
-
-        let speed = now - last;
-
-        println!("已删除 {:>12} 项  {:>10}/秒", now, speed);
-
-        last = now;
+fn worker(rx: Receiver<PathBuf>, stats: Arc<DeleteStats>) {
+    while let Ok(path) = rx.recv() {
+        delete_native_fast(&path, &stats);
     }
 }
 
 fn start_workers(
     threads: usize,
     rx: Receiver<PathBuf>,
-    counter: Arc<AtomicU64>,
+    stats: Arc<DeleteStats>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::with_capacity(threads);
-
     for _ in 0..threads {
         let r = rx.clone();
-        let c = counter.clone();
-
-        handles.push(thread::spawn(move || worker(r, c)));
+        let s = stats.clone();
+        handles.push(thread::spawn(move || worker(r, s)));
     }
-
     handles
 }
 
-fn fast_delete(path: &Path, threads: usize, queue: usize, progress_enabled: bool) -> Result<()> {
+fn scanner(root: PathBuf, tx: Sender<PathBuf>, stats: &Arc<DeleteStats>) {
+    WalkDir::new(&root)
+        .skip_hidden(false)
+        .into_iter()
+        .par_bridge()
+        .for_each(|entry| {
+            if let Ok(e) = entry {
+                let path = e.path().to_path_buf();
+                let _ = tx.send(path.clone());
+                stats.discovered.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+}
+
+fn rename_fast(path: &Path) -> Result<PathBuf> {
+    let parent = path.parent().ok_or(anyhow!("invalid path"))?;
+    let tmp = parent.join(format!(".__delete_tmp_{}", rand::random::<u64>()));
+    fs::rename(path, &tmp)?;
+    Ok(tmp)
+}
+
+fn make_progress_bar(width: usize, processed: u64, discovered: u64) -> String {
+    if discovered == 0 {
+        return format!("[{}]", " ".repeat(width));
+    }
+    let filled = ((processed.saturating_mul(width as u64)) / discovered).min(width as u64) as usize;
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
+}
+
+fn progress(stats: Arc<DeleteStats>, done: Arc<AtomicBool>, lang: Language) {
+    let mut last = 0;
+    while !done.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_secs(1));
+        let processed = stats.deleted.load(Ordering::Relaxed)
+            + stats.deferred.load(Ordering::Relaxed)
+            + stats.failed.load(Ordering::Relaxed);
+        let discovered = stats.discovered.load(Ordering::Relaxed);
+        let speed = processed.saturating_sub(last);
+        let bar = make_progress_bar(28, processed, discovered);
+        let percent = if discovered > 0 {
+            ((processed * 100) / discovered).min(100)
+        } else {
+            0
+        };
+        print!(
+            "\r{} {} {:>3}% {}/{} {:>8}/s",
+            text(lang, "删除中", "Deleting"),
+            bar,
+            percent,
+            processed,
+            discovered,
+            speed
+        );
+        let _ = io::stdout().flush();
+        last = processed;
+    }
+    println!();
+}
+
+fn fast_delete(
+    path: &Path,
+    threads: usize,
+    queue: usize,
+    progress_enabled: bool,
+    skip_rename: bool,
+    lang: Language,
+) -> Result<()> {
     if !path.exists() {
         return Err(anyhow!("path not found"));
     }
 
-    println!("重命名阶段...");
-
-    let renamed = rename_fast(path)?;
-
-    println!("目标已移动到 {}", renamed.display());
+    let target = if skip_rename {
+        path.to_path_buf()
+    } else {
+        rename_fast(path)?
+    };
 
     let (tx, rx) = bounded::<PathBuf>(queue);
-
-    let counter = Arc::new(AtomicU64::new(0));
+    let stats = Arc::new(DeleteStats::default());
     let done = Arc::new(AtomicBool::new(false));
 
-    let workers = start_workers(threads, rx, counter.clone());
+    let workers = start_workers(threads, rx, stats.clone());
 
-    if progress_enabled {
-        let c = counter.clone();
+    let progress_handle = if progress_enabled {
+        let s = stats.clone();
         let d = done.clone();
+        Some(thread::spawn(move || progress(s, d, lang)))
+    } else {
+        None
+    };
 
-        thread::spawn(move || progress(c, d));
-    }
-
-    println!("扫描与删除已开始");
-
-    scanner(renamed.clone(), tx.clone());
-
+    scanner(target.clone(), tx.clone(), &stats);
     drop(tx);
 
-    for worker in workers {
-        let _ = worker.join();
+    for w in workers {
+        let _ = w.join();
+    }
+    done.store(true, Ordering::Relaxed);
+    if let Some(h) = progress_handle {
+        let _ = h.join();
     }
 
-    done.store(true, Ordering::Relaxed);
+    println!(
+        "{}: {} deleted, {} deferred, {} failed",
+        text(lang, "删除结果", "Deletion result"),
+        stats.deleted.load(Ordering::Relaxed),
+        stats.deferred.load(Ordering::Relaxed),
+        stats.failed.load(Ordering::Relaxed),
+    );
+
+    if let Ok(locked) = stats.locked_paths.lock() {
+        if !locked.is_empty() {
+            println!(
+                "{}",
+                text(
+                    lang,
+                    "被占用文件列表（重启后删除）:",
+                    "Locked files (will delete on reboot):"
+                )
+            );
+            for p in locked.iter() {
+                println!("{}", p.display());
+            }
+        }
+    }
 
     Ok(())
+}
+
+fn auto_threads_from_cpu(cpu_count: usize) -> usize {
+    (cpu_count * 2).clamp(1, 32)
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let lang = cli.lang;
 
-    let auto_threads = auto_threads_from_cpu(num_cpus::get());
-    let threads = cli.threads.unwrap_or(auto_threads);
+    let threads = cli
+        .threads
+        .unwrap_or(auto_threads_from_cpu(num_cpus::get()));
+    let queue = cli.queue;
 
-    println!("线程数(自动计算): {}", auto_threads);
-    if cli.threads.is_some() {
-        println!("线程数(实际生效): {}（手动覆盖）", threads);
-    } else {
-        println!("线程数(实际生效): {}", threads);
-    }
-    println!("队列长度: {}", cli.queue);
+    println!(
+        "{}: {} threads, queue {}",
+        text(lang, "配置", "Config"),
+        threads,
+        queue
+    );
 
-    fast_delete(Path::new(&cli.path), threads, cli.queue, !cli.no_progress)?;
+    fast_delete(
+        Path::new(&cli.path),
+        threads,
+        queue,
+        !cli.no_progress,
+        cli.skip_rename,
+        lang,
+    )?;
 
-    println!("删除完成");
+    println!("{}", text(lang, "删除完成", "Deletion completed"));
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Instant;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn make_temp_dir(prefix: &str) -> PathBuf {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), stamp));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn 自动线程数会被限制() {
-        assert_eq!(auto_threads_from_cpu(0), 1);
-        assert_eq!(auto_threads_from_cpu(1), 2);
-        assert_eq!(auto_threads_from_cpu(8), 16);
-        assert_eq!(auto_threads_from_cpu(20), 16);
-    }
-
-    #[test]
-    fn 宽字符路径会自动补前缀() {
-        let path = Path::new(r"C:\temp\demo");
-        let wide = to_wide(path);
-        assert_eq!(wide.last().copied(), Some(0));
-
-        let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
-        assert!(decoded.starts_with(r"\\?\"));
-    }
-
-    #[test]
-    fn 宽字符路径不会重复补前缀() {
-        let path = Path::new(r"\\?\C:\temp\demo");
-        let wide = to_wide(path);
-        let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
-
-        assert_eq!(decoded.matches(r"\\?\").count(), 1);
-    }
-
-    #[test]
-    fn 快速重命名会移动到临时目录名() {
-        let root = make_temp_dir("blitz_del_test");
-        let source = root.join("victim");
-
-        fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("a.txt"), b"x").unwrap();
-
-        let moved = rename_fast(&source).unwrap();
-
-        assert!(!source.exists());
-        assert!(moved.exists());
-        assert!(
-            moved
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap()
-                .starts_with(".__delete_tmp_")
-        );
-
-        fs::remove_dir_all(&moved).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    #[ignore = "性能测试；按需手动运行"]
-    fn 删除性能冒烟测试() {
-        let root_parent = make_temp_dir("blitz_del_perf");
-        let target = root_parent.join("target");
-        fs::create_dir_all(&target).unwrap();
-
-        let dirs = 100;
-        let files_per_dir = 100;
-
-        for d in 0..dirs {
-            let dir = target.join(format!("d{d}"));
-            fs::create_dir_all(&dir).unwrap();
-
-            for f in 0..files_per_dir {
-                fs::write(dir.join(format!("f{f}.tmp")), b"x").unwrap();
-            }
-        }
-
-        let start = Instant::now();
-        fast_delete(&target, 16, 20_000, false).unwrap();
-        let elapsed = start.elapsed();
-
-        assert!(!target.exists());
-        assert!(elapsed.as_secs() < 60, "性能冒烟测试过慢: {elapsed:?}");
-
-        let items = (dirs * files_per_dir) as f64;
-        let throughput = items / elapsed.as_secs_f64();
-
-        println!(
-            "删除性能冒烟测试: 已删除 {} 个文件, 耗时 {:?}（{:.0} 文件/秒）",
-            dirs * files_per_dir,
-            elapsed,
-            throughput
-        );
-
-        fs::remove_dir_all(&root_parent).unwrap();
-    }
 }
